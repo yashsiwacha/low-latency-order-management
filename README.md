@@ -1,289 +1,136 @@
-﻿# Low-Latency Order Matching Engine
+# Low-Latency Order Matching Engine
 
-![C++](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
-![Build](https://img.shields.io/badge/Build-CMake-brightgreen.svg)
-![Tests](https://img.shields.io/badge/Tests-Enabled-success.svg)
-![Concurrency](https://img.shields.io/badge/Concurrency-Multithreaded-orange.svg)
+![C++](https://img.shields.io/badge/C%2B%2B-20-0B5FFF)
+![Architecture](https://img.shields.io/badge/Architecture-CLOB-1F7A8C)
+![Execution](https://img.shields.io/badge/Execution-Price--Time%20Priority-2D9C5A)
+![Design](https://img.shields.io/badge/Design-Multithreaded-E67E22)
 
-Production-style exchange matching core implemented in modern C++ with deterministic price-time priority, symbol-level concurrency, cancellation support, trade event capture, market depth snapshots, and trader-level PnL accounting.
+A production-style exchange matching core built in modern C++, designed to process buy and sell limit orders with deterministic price-time priority, low-latency data paths, and thread-safe order book operations.
 
-## 1. System Overview
+---
 
-This project models a simplified but realistic central limit order book (CLOB) used by exchanges.
+## What This System Does
 
-Core responsibilities:
+This engine models the heart of an electronic exchange.
 
-- Accept buy and sell limit orders.
-- Match crossing orders immediately using price-time priority.
-- Keep non-filled quantities as resting liquidity in the book.
-- Support cancellation by order id.
-- Expose real-time trade history.
-- Expose depth snapshots (top N price levels).
-- Track per-trader net position and cash PnL.
+- Accepts incoming buy and sell orders.
+- Executes trades when opposite-side prices cross.
+- Preserves strict market fairness through price-time priority.
+- Leaves unmatched quantity resting in the order book.
+- Supports order cancellation by order id.
+- Produces real-time trade events, depth snapshots, and trader-level PnL.
 
-The implementation is designed for low-latency behavior under concurrent access using efficient STL containers and lock-scoping strategies.
+---
 
-## 2. High-Level Architecture
+## Visual Architecture
 
-```text
-+-------------------------+
-|      MatchingEngine     |
-| symbol -> OrderBook map |
-+-----------+-------------+
-						|
-						| route by symbol
-						v
-+-------------------------+
-|        OrderBook        |
-|-------------------------|
-| bids: map<price, list>  |
-| asks: map<price, list>  |
-| index: id -> iterator   |
-| trades: vector<Trade>   |
-| pnl: trader -> stats    |
-+-------------------------+
+```mermaid
+flowchart LR
+    A[Client Order Flow] --> B[MatchingEngine]
+    B --> C{Symbol Router}
+    C --> D[OrderBook: EPAM]
+    C --> E[OrderBook: AAPL]
+
+    D --> F[Bids: price desc + FIFO queue]
+    D --> G[Asks: price asc + FIFO queue]
+    D --> H[Order Index: id -> location]
+    D --> I[Trade Log]
+    D --> J[Trader PnL]
 ```
 
-Component responsibilities:
+---
 
-- MatchingEngine:
-	- Owns all symbol books.
-	- Creates books lazily when first order for symbol arrives.
-	- Assigns monotonic sequence ids to incoming orders.
-	- Provides external API for place, cancel, depth, trade log, and PnL.
+## How Matching Works
 
-- OrderBook:
-	- Executes matching logic for one symbol.
-	- Maintains bid/ask ladders and FIFO queues at each price level.
-	- Stores order locator index for O(1)-style cancellation lookup.
-	- Appends trade events and updates PnL atomically with matching.
+### Price Priority
 
-## 3. Order Model And Data Flow
+- Highest bid has priority among buyers.
+- Lowest ask has priority among sellers.
+- A trade is possible when bid price >= ask price.
 
-Incoming order fields:
+### Time Priority
 
-- symbol: instrument key.
-- trader: trader/account identifier.
-- side: Buy or Sell.
-- price: limit price.
-- quantity: remaining units.
+- At the same price level, earlier orders execute first.
+- FIFO is enforced using queue-like ordering per price level.
 
-Lifecycle:
+### Fill Lifecycle
 
-1. Client submits NewOrderRequest.
-2. MatchingEngine routes by symbol and assigns sequence id.
-3. OrderBook takes write lock and attempts immediate matching.
-4. For each fill:
-	 - create Trade event,
-	 - decrement incoming and resting quantities,
-	 - remove fully filled resting orders from index and queue,
-	 - update buyer/seller PnL.
-5. If incoming quantity remains after matching, add residual as resting order preserving FIFO at its price level.
-6. Return order id (sequence id) to caller.
+1. New order arrives.
+2. Engine checks best opposite-side price.
+3. If crossing, engine fills against oldest resting order at best price.
+4. Fill repeats until incoming order is fully filled or no crossing remains.
+5. Residual quantity, if any, is inserted into the book as resting liquidity.
 
-## 4. Matching Algorithm (Price-Time Priority)
+---
 
-Buy order path:
+## Concurrency Model
 
-1. Read best ask (lowest ask price).
-2. While best ask price <= buy limit and incoming quantity > 0:
-	 - consume from head of ask FIFO queue (oldest first),
-	 - fill min(incoming.qty, resting.qty),
-	 - continue until price no longer crosses or incoming fully filled.
+The design minimizes lock contention while keeping deterministic behavior.
 
-Sell order path:
+- One global symbol registry in MatchingEngine.
+- One lock domain per symbol OrderBook.
+- Reads (depth, trade log, PnL) are shared-lock operations.
+- Writes (place/cancel/match) are unique-lock operations.
 
-1. Read best bid (highest bid price).
-2. While best bid price >= sell limit and incoming quantity > 0:
-	 - consume from head of bid FIFO queue,
-	 - fill min(incoming.qty, resting.qty),
-	 - continue until no crossing or incoming fully filled.
+Result:
 
-Determinism guarantees:
+- Different symbols can be processed in parallel.
+- Same-symbol writes remain serialized for correctness.
+- Read-heavy workloads scale better through shared access.
 
-- Better price executes first due to ordered maps.
-- Earlier arrival executes first at same price due to list FIFO ordering.
+---
 
-## 5. Data Structures And Complexity
+## Data Structures For Low Latency
 
-- Bid ladder: std::map<int64_t, std::list<Order>, std::greater<>>
-	- Best bid is begin().
-- Ask ladder: std::map<int64_t, std::list<Order>, std::less<>>
-	- Best ask is begin().
-- Price queue: std::list<Order>
-	- Stable iterators allow safe order index references.
-- Order index: std::unordered_map<OrderId, locator>
-	- locator contains side, price, and list iterator.
+| Component | Structure | Why It Is Used |
+|---|---|---|
+| Bid Ladder | map<price, list<Order>, greater<>> | Fast best-bid access and ordered traversal |
+| Ask Ladder | map<price, list<Order>, less<>> | Fast best-ask access and ordered traversal |
+| Price Queue | list<Order> | Stable iterators and FIFO semantics |
+| Cancellation Index | unordered_map<OrderId, locator> | O(1)-style lookup for cancels |
+| Trade Journal | vector<Trade> | Cache-friendly append/read of events |
+| PnL Ledger | unordered_map<trader, stats> | Fast trader-level updates |
 
-Typical operations:
+---
 
-- Place/match: O(number of fills + price-level transitions).
-- Cancel: O(1)-style index lookup + O(log N) price-level map access.
-- Depth snapshot top K: O(K + traversed queue sizes for aggregate quantity).
-- Trade log read: O(T) copy cost, where T is number of trades.
+## Market Outputs
 
-## 6. Concurrency Design
+### Trade Stream
 
-Synchronization strategy:
-
-- MatchingEngine uses shared_mutex around symbol book map.
-	- shared lock for read-only lookup,
-	- unique lock only when creating a new symbol book.
-- Each OrderBook has its own shared_mutex.
-	- unique lock for place/cancel (state mutation),
-	- shared lock for trade log, depth, PnL, and count reads.
-
-Concurrency implications:
-
-- Different symbols can progress in parallel (lock partitioning by book).
-- Reads can run concurrently with other reads for the same symbol.
-- Writes on same symbol are serialized to preserve deterministic matching and consistency.
-
-## 7. Cancellation Semantics
-
-Cancel flow:
-
-1. Locate order in order_index using id.
-2. Resolve side and price level.
-3. Erase from corresponding FIFO list.
-4. Remove empty price level from map.
-5. Remove from order_index.
-
-Behavioral notes:
-
-- Returns false when order id does not exist (already filled, canceled, or invalid).
-- Cancellation cannot remove already executed quantity.
-
-## 8. Trade Events, PnL, And Market Depth
-
-Trade event contents:
+Each execution records:
 
 - symbol
-- buy_order_id
-- sell_order_id
-- buyer
-- seller
-- price
-- quantity
-- sequence
+- buyer and seller identifiers
+- buy/sell order ids
+- execution price
+- execution quantity
+- sequence number
 
-PnL accounting:
+### Market Depth Snapshot
 
-- Buyer:
-	- net_position += quantity
-	- cash -= price * quantity
-- Seller:
-	- net_position -= quantity
-	- cash += price * quantity
+Returns top N price levels:
 
-Depth snapshot:
+- bids (best to worse)
+- asks (best to worse)
+- aggregated quantity per level
 
-- Returns top N bid and ask price levels.
-- Aggregates total remaining quantity per level.
-- Preserves natural market ordering (best-to-worse).
+### Trader PnL
 
-## 9. Reliability And Correctness Considerations
+- Buyer: position increases, cash decreases.
+- Seller: position decreases, cash increases.
 
-Implemented correctness guards:
+---
 
-- Single-writer critical sections for consistent book mutation.
-- Removal from index when orders are fully filled/canceled.
-- FIFO preservation through list head consumption.
-- Resting residual insertion after matching completes.
+## Production Readiness Characteristics
 
-Current scope limits:
+- Deterministic matching under concurrent submission.
+- Clear separation of routing (MatchingEngine) and execution (OrderBook).
+- Lock-scoped mutation paths for state consistency.
+- Memory-efficient container choices for predictable runtime behavior.
+- Extensible baseline for risk checks, persistence, and market-data streaming.
 
-- In-memory engine only (no persistence/replay).
-- No risk checks (credit, fat-finger, position limits).
-- No session controls (halts, auctions, market states).
-- No time-in-force variants beyond standard resting behavior.
+---
 
-## 10. Performance Characteristics
+## CV Summary
 
-Latency-focused choices:
-
-- STL containers chosen for predictable iterator behavior and low overhead.
-- Per-symbol locking reduces global contention.
-- Lock duration limited to mutation-critical paths.
-- Trade log reserve to reduce reallocations.
-
-Potential production upgrades:
-
-- Custom allocators and object pools.
-- Lock-free ingestion queue ahead of book workers.
-- CPU pinning and NUMA-aware book sharding.
-- Snapshot delta streams instead of full copies.
-
-## 11. Project Structure
-
-```text
-low-latency-order-matching-engine/
-	include/matching_engine/
-		matching_engine.hpp
-		order_book.hpp
-		types.hpp
-	src/
-		matching_engine.cpp
-		order_book.cpp
-		main.cpp
-	tests/
-		test_matching_engine.cpp
-	CMakeLists.txt
-	README.md
-```
-
-## 12. Build And Run
-
-### Windows (MinGW)
-
-```powershell
-cmake -S . -B build -G "MinGW Makefiles" -DCMAKE_CXX_COMPILER="C:/mingw64/bin/g++.exe" -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
-./build/matching_engine_app.exe
-```
-
-### Linux / macOS
-
-```bash
-cmake -S . -B build -DCMAKE_BUILD_TYPE=Release
-cmake --build build
-ctest --test-dir build --output-on-failure
-./build/matching_engine_app
-```
-
-## 13. Test Strategy
-
-The test executable validates:
-
-- Price-time ordering at same price level.
-- Partial fill handling.
-- Cancellation correctness and idempotence behavior.
-- PnL and depth state after executions.
-- Multi-threaded order flow stability.
-
-Run tests:
-
-```powershell
-ctest --test-dir build --output-on-failure
-```
-
-## 14. Example Runtime Output
-
-```text
-Orders submitted: 20000
-Trades executed: 14386
-Elapsed (ms): 11
-Top bids:
-	9993 -> 11
-	9992 -> 3
-Top asks:
-	10000 -> 1
-	10003 -> 12
-TRADER_0 net position: -641
-TRADER_0 cash: 6.41038e+06
-```
-
-## 15. CV Summary
-
-Built a production-style C++ matching engine with deterministic price-time execution, symbol-level concurrent order books, cancellation and fill lifecycle management, real-time depth and trade analytics, and trader-level PnL accounting.
+Built a production-style C++ matching engine implementing exchange-grade price-time priority, symbol-partitioned concurrency, low-latency STL container design, and real-time execution analytics (trade log, market depth, and trader-level PnL).
