@@ -1,4 +1,4 @@
-# Low-Latency Order Matching Engine
+﻿# Low-Latency Order Matching Engine
 
 ![C++](https://img.shields.io/badge/C%2B%2B-20-blue.svg)
 ![Build](https://img.shields.io/badge/Build-CMake-brightgreen.svg)
@@ -287,5 +287,3 @@ TRADER_0 cash: 6.41038e+06
 ## 15. CV Summary
 
 Built a production-style C++ matching engine with deterministic price-time execution, symbol-level concurrent order books, cancellation and fill lifecycle management, real-time depth and trade analytics, and trader-level PnL accounting.
-#   l o w - l a t e n c y - o r d e r - m a n a g e m e n t  
- 
